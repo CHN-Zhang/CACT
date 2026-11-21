@@ -1,30 +1,109 @@
 # CACT 编译器实验
 
-本项目基于课程 CACT 框架，使用 ANTLR 4.13.1 实现 CACT 语言的词法和语法分析。
+基于课程 CACT 框架和 ANTLR 4.13.1，实现词法、语法与语义分析，并提供自定义文本 IR 和解释器。
 
-目前已完成 **PR001** 的分析器、命令行接口和公开样例测试。PR002 的语义分析、IR 与解释执行，以及 PR003 的 RISC-V 代码生成尚未实现。
+## 实验进度
+
+| 阶段 | 内容 | 状态 |
+| --- | --- | --- |
+| PR001 | 词法与语法分析、错误处理 | 已实现 |
+| PR002 | 作用域、类型和函数检查、IR 生成与解释执行 | 已在本地实现并测试 |
+| PR003 | RISC-V 汇编生成 | 待实现 |
 
 ## 环境要求
 
-- Linux 环境（Windows 可使用 WSL）
-- 支持 C++17 的编译器、CMake 3.16 或更高版本
-- Java 11 或更高版本
-- Python 3（用于运行测试）
+- Linux，或 Windows 下的 WSL
+- 支持 C++17 的编译器
+- CMake 3.16 及以上版本
+- Java 11 及以上版本
+- Python 3，用于运行测试
+- GCC，用于解释执行结果的对照测试
 
-ANTLR 4.13.1 的生成器和 C++ runtime 已包含在 `deps/` 中。
+ANTLR 生成器和 C++ runtime 已包含在 `deps/` 中。CMake 自动生成分析器，无需修改生成的 C++ 文件。
 
-## 构建和运行
+## 构建
 
-在仓库根目录执行：
+在仓库根目录执行以下命令。
 
 ```bash
 cmake -S . -B build
 cmake --build build -j 4
-./build/compiler test/samples_lex_and_syntax/00_true_main.cact
+```
+
+生成的主要程序是 `build/compiler` 和 `build/interpreter`。
+
+## 使用方法
+
+### 检查源码
+
+默认检查词法、语法和语义。
+
+```bash
+./build/compiler test/samples_semantic/00_true_use_after_decl.cact
 echo $?
 ```
 
-编译器接收一个 CACT 源文件路径。词法、语法正确时返回 `0`，词法或语法错误返回 `1`，参数、文件或其他分析异常返回 `2`。诊断信息输出到标准错误，包含行号和列号。
+仅检查 PR001 的词法与语法时，添加 `--syntax-only`。
+
+```bash
+./build/compiler test/samples_lex_and_syntax/00_true_main.cact --syntax-only
+```
+
+编译器的退出状态如下。
+
+| 状态 | 含义 |
+| --- | --- |
+| 0 | 检查通过或 IR 输出成功 |
+| 1 | 词法、语法或语义错误 |
+| 2 | 参数、文件或其他处理异常 |
+
+错误诊断输出到标准错误，分析错误带有行号和列号。
+
+### 生成和运行 IR
+
+```bash
+./build/compiler test/samples_interpreter/1-return.c -emit-IR -o demo.ir
+./build/interpreter demo.ir
+echo $?  # 83，对应该样例 main 的返回值
+```
+
+省略 `-o demo.ir` 时，IR 输出到标准输出。参数顺序为源文件、`-emit-IR`、可选的 `-o` 和文件名。
+
+解释器从标准输入读取程序所需的数据，向标准输出写入程序输出。正常执行时，其退出状态对应 CACT 的 `main` 返回值，受操作系统进程退出状态范围约束。IR 格式或运行时错误会输出诊断并返回 2。
+
+## PR001
+
+支持关键字、标识符、数值与字符常量、注释、声明、多维数组、函数定义和调用，以及控制语句、算术和条件表达式。编译单元匹配 EOF，检查完整输入。赋值作为语句处理，不支持连续赋值。
+
+当前文法已按 PR002 说明支持 `bool` 和 `double`，以及布尔字面量和逻辑运算。声明初值采用字面量或嵌套初始化列表。
+
+## PR002
+
+语义分析按源码顺序登记变量和函数。变量通过嵌套作用域查找，函数使用独立的命名空间。函数体分析前先登记函数签名，以支持递归调用。
+
+检查范围包括同一作用域重复声明、未定义符号、操作数与赋值类型、常量赋值、数组初始化及形参维度、函数参数和返回值、布尔条件、循环控制语句，以及 `main` 签名。
+
+IR 使用项目自定义的栈式文本格式，以 `cact-ir 1` 开头。`globals` 和 `func <名称> [形参槽位...]` 分别引入全局初始化段及函数段，段末使用 `end`。每行一条指令，操作数以空格分隔。
+
+| 指令 | 用途 |
+| --- | --- |
+| `alloc`、`init` | 分配与初始化变量或数组 |
+| `push`、`drop` | 常量入栈与丢弃结果 |
+| `ref`、`index` | 取得变量或数组元素地址 |
+| `load`、`store` | 读取和写入标量 |
+| `unary`、`binary` | 一元与二元运算 |
+| `label`、`jump`、`jz`、`jnz` | 跳转与短路求值 |
+| `call`、`ret` | 函数调用与返回 |
+
+解释器按值传递标量，按引用传递数组及切片，缺省数组元素补零。提供 int、float、double、bool、char 的 `get_` 和 `print_` 内置函数。
+
+### 执行约定与限制
+
+- IR 支持 LF 和 CRLF 换行。
+- `get_char` 每次读取一个 ASCII 字符，包括空格和换行。数值输入后的分隔符保留给后续字符读取。`print_` 系列每次输出后换行。
+- 浮点字面量支持次正规数，下溢按目标浮点类型舍入。浮点运算产生非有限值时报错。
+- 运行时检查数组越界、除零、整数溢出和浮点溢出。
+- 同时活动的用户函数调用最多为 512 层，包含 `main`。超出后返回错误状态 2。
 
 ## 测试
 
@@ -32,32 +111,42 @@ echo $?
 ctest --test-dir build --output-on-failure
 ```
 
-也可以直接运行测试脚本并保存逐项结果：
+课程原有的词法语法和语义测试也可以分别运行。
 
 ```bash
-python3 test/test_pr001.py build/compiler results.json
+cd test
+bash test_syntax.sh
+bash test_semantic.sh
 ```
 
-加入 `double` 后，本地通过课程原有脚本的 27 个公开样例，以及 64 个边界用例和 3 个命令行用例。此前版本在课程集群的测试结果保留在记录中；更新后的版本尚未在集群复测。隐藏样例尚未验证，详见 [TESTING.md](TESTING.md)。
+当前本地回归结果如下。
 
-## PR001
+| 测试 | 结果 |
+| --- | --- |
+| 类型、符号表与函数表 | 通过 |
+| PR001 公开、边界和命令行用例 | 27/27、64/64、3/3 |
+| PR002 课程语义样例 | 39/39 |
+| 课程解释执行样例 | 4/4，与 GCC 的输出和退出状态一致 |
+| 补充 IR 测试 | 递归、数组切片、短路、数值边界、字符输入、CRLF 和运行时错误通过 |
 
-支持关键字、标识符、常量、注释，变量和常量声明、多维数组、函数定义及调用，以及控制语句、算术表达式和条件表达式。按小组要求，文法允许 `double` 类型的声明、数组和函数；这是一项相对于课程规范中三种基本类型说明的扩展。程序检查完整输入并匹配文件结束符；赋值作为语句处理，不支持连续赋值。
-
-本阶段不检查标识符定义、类型匹配和 `break` 所处上下文等语义问题。课程规范中初始化相关描述存在不一致，当前实现结合说明和公开样例，允许字面量及嵌套初始化列表，拒绝使用变量、函数调用或算术表达式作为声明初值。其他取舍见 [实验报告](实验报告.md)。
+未安装 GCC 时，对照脚本使用预设结果进行检查。现有 `test-results-local.json`、`test-results-cluster.json` 和 `TESTING.md` 保留了 PR001 阶段记录，当前 PR002 的验证以 CTest 中的测试为准。
 
 ## 项目结构
 
 | 路径 | 内容 |
 | --- | --- |
-| `grammar/CACT.g4` | CACT 词法与语法规则 |
-| `src/main.cpp` | 文件输入与错误处理 |
-| `deps/` | ANTLR 生成器和 C++ runtime |
-| `test/samples_lex_and_syntax/` | 课程公开词法语法样例 |
-| `test/test_pr001.py` | 公开样例、边界和命令行测试 |
-| `TESTING.md` | 测试记录与限制 |
-| `report/main.tex`、`report/main.pdf` | PR001 实验报告及 LaTeX 源码 |
-| `实验报告.md` | PR001 实验报告 Markdown 草稿 |
+| `grammar/CACT.g4` | 词法与语法规则 |
+| `src/main.cpp` | 编译器入口、文件与错误处理 |
+| `src/semantic/` | 类型、符号表、函数表、语义检查与 IR 生成 |
+| `src/interpreter.cpp` | 文本 IR 读取和解释执行 |
+| `deps/` | ANTLR 生成器与 C++ runtime |
+| `test/samples_lex_and_syntax/` | 课程词法语法样例 |
+| `test/samples_semantic/` | 课程语义样例 |
+| `test/samples_interpreter/` | 课程解释执行样例 |
+| `test/test_pr001.py` | PR001 回归测试 |
+| `test/test_pr002_semantic.py` | PR002 语义测试 |
+| `test/test_pr002_ir.py` | IR 执行与 GCC 对照测试 |
+| `report/main.tex`、`report/main.pdf` | PR001 报告 |
 | `README.course.md` | 课程原始框架说明 |
 
-`grammar/Hello.g4` 是课程入门示例，当前编译器使用 `CACT.g4`。ANTLR 生成的分析器文件位于构建目录，不需要手工修改。
+`grammar/Hello.g4` 为课程入门示例。现有报告对应 PR001，PR002 报告需另行整理。

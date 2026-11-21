@@ -61,7 +61,7 @@ CASES = [
     ("nested_function", False, "void f(){void g(){}}"),
     ("chained_assignment", False, "void f(){a=b=c;}"),
     ("comparison_assignment", False, "void f(){a=b<c;}"),
-    ("logic_in_return", False, "int f(){return !a;}"),
+    ("logic_in_return", True, "bool f(bool a){return !a;}"),
     ("comma_expression", False, "void f(){a=1,2;}"),
     ("array_comma", False, "void f(){a[1,2]=0;}"),
     ("for_loop", False, "void f(){for(;;);}"),
@@ -80,7 +80,7 @@ def main():
     results = []
 
     def check(name, expected, path, group):
-        run = subprocess.run([str(exe), str(path)], capture_output=True, text=True, timeout=15)
+        run = subprocess.run([str(exe), str(path), "--syntax-only"], capture_output=True, text=True, timeout=15)
         passed = (run.returncode == 0) == expected
         results.append({"name": name, "group": group, "expected_valid": expected,
                         "returncode": run.returncode, "passed": passed})

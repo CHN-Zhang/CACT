@@ -82,6 +82,7 @@ Literal literal(Context *ctx, bool negate = false) {
 }
 
 class Checker {
+    bool typed = false;
     SymbolTable variables;
     FunctionTable functions;
     std::vector<std::string> module{"cact-ir 1"};
@@ -262,6 +263,7 @@ class Checker {
         if (!variables.declare(symbol)) fail(ctx, "duplicate declaration of " + symbol.name);
         std::string line = "alloc " + std::to_string(symbol.slot) + ' ' + name(base);
         for (auto dim : symbol.type.dimensions) line += ' ' + std::to_string(*dim);
+        if (typed && isConst) line.replace(0, 5, "const");
         emit(std::move(line));
         if (auto *init = ctx->constInitVal()) initialize(init, symbol, 0, 0);
     }
@@ -361,9 +363,18 @@ class Checker {
             const auto id = nextSlot++;
             if (!variables.declare({params[i]->IDENT()->getText(), signature.parameters[i], id}))
                 fail(params[i], "duplicate parameter");
-            header += ' ' + std::to_string(id);
+            if (!typed) header += ' ' + std::to_string(id);
         }
+        if (typed) header += " " + name(resultType);
         emit(std::move(header));
+        if (typed) {
+            auto id = nextSlot - params.size();
+            for (const auto &type : signature.parameters) {
+                auto line = "param " + std::to_string(id++) + " " + name(type.base);
+                for (auto dim : type.dimensions) line += " " + std::to_string(dim.value_or(0));
+                emit(std::move(line));
+            }
+        }
         const bool returns = block(ctx->block(), false);
         if (!returns && resultType != BaseType::Void) fail(ctx, "function may end without return");
         if (resultType == BaseType::Void) emit("ret 0");
@@ -373,7 +384,8 @@ class Checker {
     }
 
 public:
-    std::vector<std::string> run(P::CompUnitContext *unit) {
+    std::vector<std::string> run(P::CompUnitContext *unit, bool backend) {
+        typed = backend;
         for (auto base : {BaseType::Int, BaseType::Float, BaseType::Double, BaseType::Bool, BaseType::Char}) {
             functions.declare({"get_" + name(base), scalar(base), {}});
             functions.declare({"print_" + name(base), scalar(BaseType::Void), {scalar(base)}});
@@ -392,7 +404,7 @@ public:
 };
 } // namespace
 
-std::vector<std::string> compileUnit(CACTParser::CompUnitContext *unit) {
-    return Checker{}.run(unit);
+std::vector<std::string> compileUnit(CACTParser::CompUnitContext *unit, bool typed) {
+    return Checker{}.run(unit, typed);
 }
 } // namespace cact

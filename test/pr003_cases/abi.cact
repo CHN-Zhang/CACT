@@ -1,0 +1,24 @@
+int calls;
+bool touch() {
+    calls = calls + 1;
+    return true;
+}
+int sum(int a,int b,int c,int d,int e,int f,int g,int h,int i,int j) {
+    return a+b+c+d+e+f+g+h+i+j;
+}
+double tail(double a,double b,double c,double d,double e,double f,double g,double h,double i) {
+    return -i + h;
+}
+int read(int a[][3]) { return a[999][2]; }
+int main() {
+    int v[1000][3] = {{1,2}};
+    char ch;
+    ch = get_char();
+    print_char(ch);
+    if (false && touch() || true && !false) {
+        v[999][2] = sum(1,2,3,4,5,6,7,8,9,10) + (2+3)*4;
+    }
+    print_int(read(v)*8+0);
+    print_double(tail(1.0,2.0,3.0,4.0,5.0,6.0,7.0,8.0,9.0));
+    return calls + v[998][2];
+}

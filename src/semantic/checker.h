@@ -11,5 +11,5 @@ public:
     using std::runtime_error::runtime_error;
 };
 
-std::vector<std::string> compileUnit(CACTParser::CompUnitContext *unit);
+std::vector<std::string> compileUnit(CACTParser::CompUnitContext *unit, bool typed = false);
 }

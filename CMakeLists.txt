@@ -20,7 +20,7 @@ file(GLOB_RECURSE ANTLR_SOURCES CONFIGURE_DEPENDS "deps/antlr4-runtime/*.cpp")
 add_library(antlr STATIC ${ANTLR_SOURCES})
 target_include_directories(antlr PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/deps/antlr4-runtime")
 target_link_libraries(antlr PUBLIC Threads::Threads)
-add_executable(compiler src/main.cpp src/semantic/checker.cpp ${GENERATED_SOURCES})
+add_executable(compiler src/rv64.cpp src/main.cpp src/semantic/checker.cpp ${GENERATED_SOURCES})
 target_include_directories(compiler PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 add_executable(interpreter src/interpreter.cpp)
 target_compile_options(interpreter PRIVATE -Wall -Wextra)
@@ -39,4 +39,12 @@ if(Python3_FOUND)
         "${CMAKE_CURRENT_SOURCE_DIR}/test/test_pr002_semantic.py" $<TARGET_FILE:compiler>)
     add_test(NAME pr002_ir COMMAND ${Python3_EXECUTABLE}
         "${CMAKE_CURRENT_SOURCE_DIR}/test/test_pr002_ir.py" $<TARGET_FILE:compiler> $<TARGET_FILE:interpreter>)
+endif()
+
+# Keep frontend-only builds usable on hosts without a cross toolchain.
+find_program(RV64_GCC riscv64-linux-gnu-gcc)
+find_program(RV64_QEMU qemu-riscv64)
+if(Python3_FOUND AND RV64_GCC AND RV64_QEMU)
+    add_test(NAME pr003_rv64 COMMAND ${Python3_EXECUTABLE}
+        "${CMAKE_CURRENT_SOURCE_DIR}/test/test_pr003.py" $<TARGET_FILE:compiler>)
 endif()

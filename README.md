@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | PR001 | 词法与语法分析、错误处理 | 已实现 |
 | PR002 | 作用域、类型和函数检查、IR 生成与解释执行 | 已在本地实现并测试 |
-| PR003 | RISC-V 汇编生成 | 待实现 |
+| PR003 | RV64 汇编生成、局部优化、临时值寄存器分配 | 已实现 |
 
 ## 环境要求
 
@@ -36,7 +36,7 @@ cmake --build build -j 4
 
 ### 检查源码
 
-默认检查词法、语法和语义。
+默认检查词法、语法和语义，通过后在当前目录生成同名 .s 文件。
 
 ```bash
 ./build/compiler test/samples_semantic/00_true_use_after_decl.cact
@@ -53,7 +53,7 @@ echo $?
 
 | 状态 | 含义 |
 | --- | --- |
-| 0 | 检查通过或 IR 输出成功 |
+| 0 | 检查通过或输出成功 |
 | 1 | 词法、语法或语义错误 |
 | 2 | 参数、文件或其他处理异常 |
 
@@ -150,3 +150,23 @@ bash test_semantic.sh
 | `README.course.md` | 课程原始框架说明 |
 
 `grammar/Hello.g4` 为课程入门示例。现有报告对应 PR001，PR002 报告需另行整理。
+
+## PR003 后端
+
+在项目根目录构建后执行以下命令。省略优化选项时使用 `-O0`，`-o` 可指定输出位置。
+
+```bash
+./build/compiler -O1 test/samples_codegen/fib_subseq.cact -o fib.s
+riscv64-linux-gnu-gcc -static fib.s test/libcactio.c -o fib
+echo 50 | qemu-riscv64 ./fib
+python3 test/test_pr003.py ./build/compiler
+```
+
+- `-O0` 把表达式栈和局部变量放在当前栈帧中。整数和地址使用不同宽度，浮点计算采用单精度或双精度指令。
+- `-O1` 在内部 IR 上折叠整数常量，去掉恒等运算、冗余跳转和不可达指令，合并直接加载并把乘正二次幂转换为移位。
+- `-O2` 在 O1 基础上用 s1 到 s6 保存前六层临时值，超出部分回到栈中，紧邻使用时直接传递结果。
+- `-emit-IR` 仍输出 PR002 文本格式。后端单独接收有类型的函数签名。
+
+Ubuntu 上安装 `gcc-riscv64-linux-gnu libc6-dev-riscv64-cross qemu-user` 后重新运行 CMake 即可启用 CTest 的 pr003_rv64。测试需要本机 GCC 生成性能程序的对照结果。功能样例的 .out 首行是加载器提示，最后一行是退出码，中间各行与标准输出逐行比较。
+
+在课程环境中用 `python3 test/bench_spike.py ./build/compiler` 输出三档动态指令数。脚本默认调用 `riscv64-unknown-elf-gcc` 和 `spike pk -s`，可用环境变量 RVCC、SPIKE 和 PK 指定实际路径。不同 C 库、pk 版本和输入会改变总数。

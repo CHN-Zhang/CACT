@@ -52,3 +52,10 @@ void put_array(int size, int *arr) {
     }
     printf("\n");
 }
+char get_char(void) {
+    return (char)getchar();
+}
+
+void print_char(char value) {
+    printf("%c\n", value);
+}

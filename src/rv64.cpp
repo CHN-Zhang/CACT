@@ -1,7 +1,12 @@
 #include "rv64.h"
+#include "optimizer.h"
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <iomanip>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <stdexcept>
@@ -76,6 +81,32 @@ struct Slot
     string label{};
 };
 
+template <typename T> bool foldFP(Inst &left, const Inst &right, const string &op)
+{
+    auto parse = [](const string &s) -> T {
+        if constexpr (sizeof(T) == 4)
+            return strtof(s.c_str(), nullptr);
+        return strtod(s.c_str(), nullptr);
+    };
+    T a = parse(left[2]), b = parse(right[2]), value;
+    if (op == "+")
+        value = a + b;
+    else if (op == "-")
+        value = a - b;
+    else if (op == "*")
+        value = a * b;
+    else if (op == "/" && b != 0)
+        value = a / b;
+    else
+        return false;
+    if (!isfinite(value))
+        return false;
+    ostringstream text;
+    text << setprecision(numeric_limits<T>::max_digits10) << value;
+    left[2] = text.str();
+    return true;
+}
+
 // Rewrite only adjacent producers. Labels and calls stop all matching.
 Code optimize(const Code &src)
 {
@@ -100,6 +131,17 @@ Code optimize(const Code &src)
         {
             out.back()[0] = "read";
             continue;
+        }
+        if (op == "binary" && out.size() >= 2 && out.back()[0] == "push" && fp(out.back()[1]))
+        {
+            auto &left = out[out.size() - 2];
+            const auto &right = out.back();
+            if (left[0] == "push" && left[1] == right[1] &&
+                (left[1] == "float" ? foldFP<float>(left, right, i[1]) : foldFP<double>(left, right, i[1])))
+            {
+                out.pop_back();
+                continue;
+            }
         }
         if (op == "binary" && !out.empty() && out.back()[0] == "push" && out.back()[1] == "int")
         {
@@ -161,6 +203,16 @@ struct ABI
 struct Backend
 {
     int level = 0;
+    opt::Plan plan;
+    set<string> globalArrays, functions;
+    string symbol(const string &name) const
+    {
+        return name != "main" && functions.count(name) ? ".Lcact_" + name : name;
+    }
+    string home(const string &id) const
+    {
+        return "s" + num(plan.regs.at(id));
+    }
     map<string, Slot> slots;
     map<string, string> results;
     ostringstream result, body;
@@ -324,7 +376,7 @@ struct Backend
         }
         outgoing = max(outgoing, abi.bytes);
         stack.resize(first);
-        emit("call " + name);
+        emit("call " + symbol(name));
         auto t = results.at(name);
         if (fp(t))
         {
@@ -343,7 +395,11 @@ struct Backend
         if (op == "alloc" || op == "const")
         {
             auto &s = slots.at(a);
-            if (s.type.dims.empty())
+            if (plan.noZero.count(a))
+                return;
+            if (plan.regs.count(a))
+                emit("li " + home(a) + ", 0");
+            else if (s.type.dims.empty())
                 mem(s.type.width() == 8 ? "sd" : "sw", "zero", s.offset);
             else
             {
@@ -353,11 +409,26 @@ struct Backend
                 emit("call memset");
             }
         }
-        else if (op == "init")
+        else if (op == "init" || op == "write")
         {
             auto &s = slots.at(a);
+            if (plan.regs.count(a))
+            {
+                pop(home(a));
+                return;
+            }
             pop();
-            mem(s.type.width() == 8 ? "sd" : "sw", "t0", s.offset + stoll(i[2]) * s.type.width());
+            string ins = s.type.width() == 8 ? "sd" : "sw";
+            if (!s.label.empty())
+            {
+                emit("lla t1, " + s.label);
+                mem(ins, "t0", 0, "t1");
+            }
+            else
+            {
+                N index = op == "init" ? stoll(i[2]) : 0;
+                mem(ins, "t0", s.offset + index * s.type.width());
+            }
         }
         else if (op == "push")
         {
@@ -367,6 +438,16 @@ struct Backend
         else if (op == "ref" || op == "read")
         {
             auto &s = slots.at(a);
+            if (op == "read" && plan.regs.count(a))
+            {
+                push(s.type, home(a));
+                return;
+            }
+            if (op == "ref" && plan.bases.count(a))
+            {
+                push(s.type, "s" + num(plan.bases.at(a)));
+                return;
+            }
             if (op == "read" && s.label.empty())
                 mem(s.type.width() == 8 ? "ld" : "lw", "t0", s.offset);
             else
@@ -464,15 +545,76 @@ struct Backend
         else
             throw runtime_error("unknown IR " + op);
     }
+    // Match only contiguous producers and a single consumer in one block.
+    // Both sources are stable until the operation executes. RISC-V permits
+    // the destination to overlap either source, including loop increments.
+    size_t direct(const Code &code, size_t j)
+    {
+        if (j + 2 >= code.size())
+            return 0;
+        const auto &l = code[j], &r = code[j + 1], &op = code[j + 2];
+        if (l[0] != "read" || !plan.regs.count(l[1]) || op[0] != "binary")
+            return 0;
+        auto t = slots.at(l[1]).type;
+        if (t.base != "int")
+            return 0;
+        string lhs = home(l[1]), rhs, ins;
+        bool comparison = false;
+        if (r[0] == "push" && r[1] == "int" && (op[1] == "+" || op[1] == "-"))
+        {
+            N imm = stoll(r[2]);
+            if (op[1] == "-")
+                imm = -imm;
+            if (imm < -2048 || imm > 2047)
+                return 0;
+            ins = "addiw";
+            rhs = num(imm);
+        }
+        else if (r[0] == "read" && plan.regs.count(r[1]))
+        {
+            rhs = home(r[1]);
+            if (op[1] == "+")
+                ins = "addw";
+            else if (op[1] == "-")
+                ins = "subw";
+            else if (op[1] == "*")
+                ins = "mulw";
+            else if (op[1] == "<" || op[1] == ">")
+            {
+                comparison = true;
+                if (op[1] == ">")
+                    swap(lhs, rhs);
+                ins = "slt";
+            }
+            else
+                return 0;
+        }
+        else
+            return 0;
+        bool write = j + 3 < code.size() && code[j + 3][0] == "write" && plan.regs.count(code[j + 3][1]);
+        auto dest = write ? home(code[j + 3][1]) : "t0";
+        emit(ins + " " + dest + ", " + lhs + ", " + rhs);
+        if (!write)
+            push(comparison ? Type{"bool"} : t);
+        return write ? 4 : 3;
+    }
+
     void function(string name, Code code)
     {
         if (level)
             code = optimize(code);
+        plan = level ? opt::analyze(code, level, globalArrays) : opt::Plan{};
+        set<int> saved;
+        for (auto &item : plan.regs)
+            saved.insert(item.second);
+        for (auto &item : plan.bases)
+            saved.insert(item.second);
+        name = symbol(name);
         used = 0;
         stack.clear();
         incoming.clear();
         epilogue = ".Lexit_" + name;
-        locals = 16 + 8 * regs();
+        locals = 16 + 8 * (regs() + saved.size());
         peak = outgoing = 0;
         ABI abi;
         for (auto &i : code)
@@ -481,7 +623,7 @@ struct Backend
                 continue;
             auto t = typeOf(i);
             bool param = i[0] == "param";
-            N size = param ? 8 : t.bytes();
+            N size = plan.regs.count(i[1]) ? 0 : (param ? 8 : t.bytes());
             if (size > INT64_MAX - locals - 16)
                 throw runtime_error("frame too large");
             locals = (locals + size + 7) & ~N(7);
@@ -489,22 +631,36 @@ struct Backend
             if (param)
             {
                 auto r = abi.next(t);
+                if (plan.noZero.count(i[1]))
+                    continue;
                 if (r.empty())
                     mem("ld", "t0", abi.bytes - 8);
                 else if (r[0] == 'f')
                     fromFP(t.base, r);
                 else
                     emit("mv t0, " + r);
-                mem("sd", "t0", -locals);
+                if (plan.regs.count(i[1]))
+                    emit("mv " + home(i[1]) + ", t0");
+                else
+                    mem("sd", "t0", -locals);
             }
         }
-        for (auto &i : code)
-            lower(i);
+        for (size_t j = 0; j < code.size();)
+        {
+            const size_t consumed = level == 2 ? direct(code, j) : 0;
+            if (consumed)
+                j += consumed;
+            else
+                lower(code[j++]);
+        }
         N frame = (locals + peak + outgoing + 15) & ~N(15);
         flush();
         auto instructions = body.str();
         body.str("");
-        result << ".text\n.align 2\n.globl " << name << "\n.type " << name << ", @function\n" << name << ":\n";
+        result << ".text\n.align 2\n";
+        if (name == "main")
+            result << ".globl main\n";
+        result << ".type " << name << ", @function\n" << name << ":\n";
         emit("mv t0, sp");
         addr("sp", "sp", -frame);
         mem("sd", "ra", -8, "t0");
@@ -512,7 +668,21 @@ struct Backend
         emit("mv s0, t0");
         for (int i = 1; i <= used; i++)
             mem("sd", "s" + num(i), -16 - 8 * i);
+        N off = -16 - 8 * regs();
+        for (int r : saved)
+        {
+            off -= 8;
+            mem("sd", "s" + num(r), off);
+        }
+        for (auto &entry : plan.bases)
+            emit("lla s" + num(entry.second) + ", " + slots.at(entry.first).label);
         body << instructions << epilogue << ":\n";
+        off = -16 - 8 * regs();
+        for (int r : saved)
+        {
+            off -= 8;
+            mem("ld", "s" + num(r), off);
+        }
         for (int i = 1; i <= used; i++)
             mem("ld", "s" + num(i), -16 - 8 * i);
         mem("ld", "ra", -8);
@@ -530,6 +700,8 @@ struct Backend
             auto t = typeOf(i);
             auto label = ".Lobj" + i[1];
             slots[i[1]] = {t, 0, false, label};
+            if (!t.dims.empty())
+                globalArrays.insert(i[1]);
             N pos = 0;
             ostringstream data;
             while (k < code.size() && code[k][0] == "push")
@@ -576,6 +748,7 @@ struct Backend
             if (i[0] == "func")
             {
                 name = i[1];
+                functions.insert(name);
                 results[name] = i[2];
             }
             else if (i[0] == "end")

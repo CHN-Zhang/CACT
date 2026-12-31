@@ -1,0 +1,9 @@
+int hits;
+void memset() { hits = hits + 1; }
+int get_array(int x) { return x + 1; }
+int main() {
+    int v[5];
+    print_int(hits + v[4]);
+    memset();
+    return get_array(hits);
+}

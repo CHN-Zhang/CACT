@@ -329,10 +329,16 @@ class Checker {
             return true;
         } else if (ctx->ASSIGN()) {
             auto left = address(ctx->lVal());
+            // Only direct scalar assignments can bypass address materialization.
+            std::string target;
+            if (typed && ctx->lVal()->exp().empty()) {
+                target = code->back().substr(4);
+                code->pop_back();
+            }
             auto right = expression(ctx->exp());
             if (left.isConst || !left.isScalar() || !left.sameValueType(right))
                 fail(ctx, "assignment requires a mutable scalar of the same type");
-            emit("store");
+            emit(target.empty() ? "store" : "write " + target);
         } else if (ctx->exp()) {
             if (expression(ctx->exp()).base != BaseType::Void) emit("drop");
         }

@@ -42,6 +42,37 @@ def check(case):
             return f"{case.name}: timeout"
 
 
+def check_optimization():
+    """Check the expected transformations as well as their runtime results."""
+    with tempfile.TemporaryDirectory() as folder:
+        wd = Path(folder)
+        src = wd/"probe.cact"
+        src.write_text("""
+int f(int x, int y){
+    int a,b;
+    a=x*y;
+    b=x*y;
+    return a+b;
+}
+int main(){
+    int i=0;
+    while(i<10) i=i+1;
+    print_float(0.25f+0.5f);
+    return f(i,2);
+}
+""")
+        def assembly(*options):
+            sp.run([compiler, *options, src], cwd=wd, check=True)
+            return (wd/"probe.s").read_text()
+        plain, one, two = [assembly(f"-O{i}") for i in range(3)]
+        assert plain == assembly()
+        assert plain.count("mulw ") == 2 and one.count("mulw ") == 1
+        assert "fadd.s " in plain and "fadd.s " not in one
+        assert "addiw s" in two
+        assert "call .Lcact_f" in two
+
+
+check_optimization()
 with tempfile.TemporaryDirectory() as folder:
     obj = Path(folder)/"io.o"
     sp.run([cc, "-c", root/"libcactio.c", "-o", obj], check=True)

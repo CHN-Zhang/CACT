@@ -1,0 +1,28 @@
+int count;
+int inc() { count=count+1; return count; }
+int f(int x, int y) {
+    int a,b,c,d,e,f1,g;
+    a=x+y;
+    b=x+y;
+    x=x+1;
+    c=x+y;
+    d=inc();
+    d=4;
+    e=5;
+    f1=6;
+    g=7;
+    while (x<9) {
+        x=x+1;
+        if (x==6) continue;
+        if (x==8) break;
+        if (x<6) a=a+1;
+        else b=b+1;
+    }
+    return a+b+c+d+e+f1+g+count;
+}
+int main() {
+    print_int(f(3,2));
+    print_float(0.25f + 0.5f);
+    print_double(1.5 * 2.0);
+    return count;
+}

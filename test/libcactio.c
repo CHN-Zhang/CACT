@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
+#include <string.h>
 
 // printers
 void print_int(int x) {
@@ -20,6 +21,12 @@ void print_bool(bool x) {
 }
 
 // scanners
+bool get_bool(void) {
+    char token[6];
+    return scanf("%5s", token) == 1 &&
+           (strcmp(token, "true") == 0 || strcmp(token, "1") == 0);
+}
+
 int get_int() {
     int x;
     //fprintf(stderr, "please enter an int number:\n");

@@ -1,0 +1,7 @@
+int main() {
+    print_bool(get_bool());
+    print_bool(get_bool());
+    print_bool(get_bool());
+    print_bool(get_bool());
+    return 0;
+}

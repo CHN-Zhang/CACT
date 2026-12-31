@@ -172,3 +172,10 @@ python3 test/test_pr003.py ./build/compiler
 Ubuntu 上安装 `gcc-riscv64-linux-gnu libc6-dev-riscv64-cross qemu-user` 后重新运行 CMake 即可启用 CTest 的 pr003_rv64。测试需要本机 GCC 生成性能程序的对照结果。功能样例的 .out 首行是加载器提示，最后一行是退出码，中间各行与标准输出逐行比较。
 
 在课程环境中用 `python3 test/bench_spike.py ./build/compiler` 输出三档动态指令数。脚本默认调用 `riscv64-unknown-elf-gcc` 和 `spike pk -s`，可用环境变量 RVCC、SPIKE 和 PK 指定实际路径。不同 C 库、pk 版本和输入会改变总数。
+
+### PR003 实验报告与验证数据
+
+- [实验报告 PDF](report/PR003/main.pdf) 和 [LaTeX 源文件](report/PR003/main.tex)
+- [集群功能测试明细](report/PR003/cluster.csv) 和 [Spike 动态指令数](report/PR003/spike.csv)
+
+课程集群使用 G++ 11.4 构建编译器，并在独立目录使用自备的 RV64 工具和 Spike 执行测试。三个优化级别共通过 234 次验证，覆盖 71 个功能样例、3 个性能程序和 4 个扩展样例。另可在工程根目录运行 `python3 report/PR003/stress.py ./build/compiler`，使用本机 GCC、UBSan 和 QEMU 对照 80 个随机生成的函数。

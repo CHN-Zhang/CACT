@@ -1,0 +1,223 @@
+\documentclass[UTF8,a4paper,11pt]{ctexart}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{array}
+\usepackage{amsmath}
+\usepackage{etoolbox}
+\hypersetup{colorlinks=true,linkcolor=blue,urlcolor=blue}
+\lstset{basicstyle=\ttfamily\small,breaklines=true,frame=single,columns=fullflexible,showstringspaces=false}
+\BeforeBeginEnvironment{lstlisting}{\par\addvspace{8pt}\noindent\begin{minipage}{\linewidth}\vspace{6pt}}
+\AfterEndEnvironment{lstlisting}{\vspace{3pt}\end{minipage}\par\addvspace{4pt}}
+\title{编译原理研讨课实验报告\\[0.4em]\large 实验四 PR003：CACT 目标代码生成与优化}
+\author{组号：1\\成员及分工：韩旭成(组长)，张高翔}
+\date{}
+\usepackage{tikz}
+\newcommand{\code}[1]{\texttt{#1}}
+\begin{document}
+\maketitle
+
+\section{任务说明}
+本次实验把 PR001 的词法、语法分析和 PR002 的语义检查、栈式 IR 连接到 RV64 后端。目标是正确处理局部变量、递归调用、数组和浮点运算，并通过同一程序在不同优化级别下的动态指令数评价优化效果。
+
+编译器默认使用 \code{-O0}，在当前目录生成与输入同名的汇编文件。使用 \code{-o} 可指定路径。词法、语法或语义错误返回 1，参数和文件错误返回 2。通过检查后才生成汇编。原有的 \code{--syntax-only} 和 \code{-emit-IR} 入口继续用于前端回归测试。
+\section{分工}
+实验小组成员为韩旭成（组长）、张高翔。
+\begin{itemize}[leftmargin=2em]
+  \item 后端代码生成模块：补充 IR 类型信息，实现栈帧布局、数组寻址、函数调用和 RV64 指令选择。
+  \item 优化模块：构建控制流图，完成局部优化、活跃变量分析和线性扫描寄存器分配。
+  \item 集成与验证模块：运行前端回归测试和后端功能测试，统计 Spike 动态指令数，整理实验结果与报告。
+\end{itemize}
+
+\section{实验设计}
+\subsection{总体流程及与 PR002 的衔接}
+PR002 的解释器在运行时知道操作数的类型。生成机器指令时，后端必须提前知道参数应放入整数寄存器还是浮点寄存器、数组索引跨过多少字节，以及调用结束后从哪里读取结果。因此，语义分析阶段在后端模式下将返回类型写入函数头，用 \code{param} 记录形参槽号、元素类型和维度，另用 \code{const} 标记常量。对外导出的文本 IR 仍采用原格式。
+
+\subsection{控制流与表达式栈}
+后端按函数处理指令。每项临时值具有静态类型和固定的栈深位置。遇到条件跳转时先弹出条件，再保存目标标签对应的栈状态。处理标签时恢复对应类型序列。相同深度的结果在各条路径上使用相同位置，汇合后可以直接读取。
+
+例如短路表达式 $a \land b$ 在 $a$ 为假时跳到常量假分支，另一条路径求出 $b$。两条路径各留下一个布尔值。若把两条路径当成顺序执行，编译期栈深就会多出一层，后续分支可能读错临时值。扩展测试使用带计数副作用的函数检查右侧是否真的被跳过。
+
+
+\subsection{栈帧与调用约定}
+每次调用保存入口栈指针，用 \code{s0} 指向调用前的栈顶。先为形参和局部对象确定偏移，再生成函数体并记录临时区峰值及出参区最大值，最后补写序言和尾声。总帧长向上对齐到 16 字节。
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+位置（高地址到低地址）& 存储内容 & 用途\\
+\midrule
+\code{s0} 及以上 & 调用方传来的栈参数 & 读取溢出参数\\
+\code{s0-8}、\code{s0-16} & 返回地址、原帧指针 & 递归返回\\
+保存区与局部区 & 保存寄存器、形参、局部对象 & 每次调用独立分配\\
+临时区 & 表达式栈中需要落栈的值 & 每槽 8 字节\\
+\code{sp} 开始 & 调用其他函数所需栈参数 & 预留最大需求量\\
+\bottomrule
+\end{tabular}
+\end{center}
+整数和指针按顺序使用 \code{a0} 至 \code{a7}，浮点标量优先使用 \code{fa0} 至 \code{fa7}。浮点寄存器耗尽时使用可用整数寄存器，再溢出到栈上。全部实参求值完成后统一装入参数位置，防止嵌套调用覆盖此前求出的实参。多个返回点共用同一段恢复代码。
+
+\subsection{数据布局和指令选择}
+全局常量、非零初始化变量和零初始化变量分别放入只读段、数据段和 BSS 段。局部数组先清零，再按初始化偏移写入显式值。数组采用行优先布局，例如 \code{int a[1000][3]} 中的 \code{a[i][j]} 相对基址偏移为 $12i+4j$ 字节。偏移超出有符号 12 位立即数范围时，先将偏移装入寄存器，再与基址相加。
+
+整数采用 \code{addw}、\code{mulw} 等 32 位运算，地址使用 64 位运算。浮点常量按位保存，运算前移入浮点寄存器，分别选择单精度和双精度指令。浮点大于比较通过交换操作数再执行小于比较实现。
+\subsection{运行库与用户符号隔离}
+早期版本直接导出所有函数名。若源程序定义同名函数 \code{memset}，数组清零就可能调用用户代码。测试中解释器返回 0，旧版 RV64 程序却返回 4。另一个冲突来自运行库中的 \code{get\_array}，链接器会报告重复定义。
+
+现在只有 \code{main} 作为程序入口导出，其他用户函数的定义和调用目标统一改为 \code{.Lcact\_} 加原名，编译器生成的清零调用仍指向运行库。布尔输入函数也加入了配套运行库，支持 \code{true}、\code{false}、\code{1} 和 \code{0}。上述两类错误已纳入回归样例。
+
+
+\subsection{基本块划分}
+函数首条指令、标签和终结指令的下一条指令都是基本块入口。无条件跳转只连接目标块，条件跳转还连接顺序后继，返回指令没有后继。优化器从入口遍历后继，移除不可达块，再重建控制流图用于活跃变量分析。
+
+以 \code{int i=0; while(i<10) i=i+1; return i;} 为例，条件块有两个后继。循环体到条件块的回边决定了哪些值必须跨迭代保存。
+\begin{center}
+\begin{tikzpicture}[b/.style={draw=black,rounded corners,fill=black!3,minimum width=4cm,minimum height=0.93cm},>=stealth,thick]
+\node[b] (init) at (0,0) {B0 \quad 初始化 $i=0$};
+\node[b] (cond) at (0,-1.8) {B1 \quad 判断 $i<10$};
+\node[b] (body) at (0,-3.7) {B2 \quad $i\leftarrow i+1$};
+\node[b] (end) at (6,-1.8) {B3 \quad 返回 $i$};
+\draw[->] (init)--(cond);
+\draw[->] (cond)--node[right]{真}(body);
+\draw[->] (cond)--node[above]{假}(end);
+\draw[->,black] (body.west)--++(-1,0) |- (cond.west);
+\end{tikzpicture}
+\end{center}
+\subsection{用数据流方程确定活跃集合}
+每个基本块维护两个集合。$\mathrm{USE}$ 记录在块内首次赋值前读到的变量，$\mathrm{DEF}$ 记录在块内写过的变量。从空集开始逆序迭代，直到所有块的入口集合不再改变。
+\begin{align*}
+\mathrm{OUT}(B)&=\bigcup_{S\in\mathrm{succ}(B)}\mathrm{IN}(S)\\
+\mathrm{IN}(B)&=\mathrm{USE}(B)\cup(\mathrm{OUT}(B)-\mathrm{DEF}(B))
+\end{align*}
+\begin{center}
+\begin{tabular}{ccccc}
+\toprule
+基本块 & USE & DEF & IN & OUT\\
+\midrule
+B0 & $\emptyset$ & $\{i\}$ & $\emptyset$ & $\{i\}$\\
+B1 & $\{i\}$ & $\emptyset$ & $\{i\}$ & $\{i\}$\\
+B2 & $\{i\}$ & $\{i\}$ & $\{i\}$ & $\{i\}$\\
+B3 & $\{i\}$ & $\emptyset$ & $\{i\}$ & $\emptyset$\\
+\bottomrule
+\end{tabular}
+\end{center}
+B2 写回的值由下一次条件判断读取，因此不能删除。相反，若局部变量声明后还未读取就被重新赋值，声明时的清零可以省略。只有不可被间接访问的局部标量参与这类消除，数组写入和全局写入保留。
+
+
+\subsection{O1 局部优化}
+整数常量折叠先以 64 位计算，结果超出 32 位范围时保留原指令。浮点折叠分别按单精度、双精度计算，跳过除零和非有限结果。其他变换包括去掉加零和乘一、把乘正二次幂改为左移、合并直接加载和删除冗余跳转。
+
+对 \code{a=x*y; b=x*y;}，第一条赋值建立表达式与结果变量的对应关系。操作数和结果变量都带有版本号，第二次计算时版本仍然有效才能直接读取 $a$。遇到调用、间接写入或块边界时清空缓存。若某次写入已无用途，仍要保留右侧可能发生的调用。例如 \code{d=inc(); d=4;} 中，函数对全局计数器的修改必须生效。
+
+\subsection{O2 函数级线性扫描}
+对每个局部标量收集读写位置，再用基本块入口和出口的活跃信息扩展区间。按起点排序，扫描时释放终点早于当前起点的区间。局部变量和标量参数使用 \code{s7} 至 \code{s11}，表达式栈的前六层使用 \code{s1} 至 \code{s6}。寄存器不足时，普通访问权重取 1，循环内访问权重取 8。候选区间权重更高时，将较低权重的区间整体放回栈中。
+
+全函数都未分配给标量的寄存器还可以在入口保存循环中使用的全局数组基址。即使外部函数修改了数组内容，基址仍然有效。数组元素继续在实际访问点读取。
+
+\subsection{循环自增的实际汇编}
+下表列出 \code{i=i+1} 对应的片段，省略条件判断与循环回跳。O2 用 \code{addiw} 原地更新 \code{s7}。
+\begin{center}
+\small
+\renewcommand{\arraystretch}{0.94}
+\begin{tabular}{lll}
+\toprule
+O0（13 条）& O1（10 条）& O2（1 条）\\
+\midrule
+\ttfamily addi t0,s0,-24 & \ttfamily lw t0,-24(s0) & \ttfamily addiw s7,s7,1\\
+\ttfamily sd t0,-32(s0)&\ttfamily sd t0,-32(s0)&\\
+\ttfamily ld t0,-32(s0)&\ttfamily li t0,1&\\
+\ttfamily lw t0,0(t0)&\ttfamily sd t0,-40(s0)&\\
+\ttfamily sd t0,-32(s0)&\ttfamily ld t1,-40(s0)&\\
+\ttfamily li t0,1&\ttfamily ld t0,-32(s0)&\\
+\ttfamily sd t0,-40(s0)&\ttfamily addw t0,t0,t1&\\
+\ttfamily ld t1,-40(s0)&\ttfamily sd t0,-32(s0)&\\
+\ttfamily ld t0,-32(s0)&\ttfamily ld t0,-32(s0)&\\
+\ttfamily addw t0,t0,t1&\ttfamily sw t0,-24(s0)&\\
+\ttfamily sd t0,-32(s0)&&\\
+\ttfamily ld t0,-32(s0)&&\\
+\ttfamily sw t0,-24(s0)&&\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{实验实现与结果}
+\subsection{实验环境与文件组织}
+本次实验在 Linux 环境下使用 CMake 构建。前端通过 \path{src/semantic/checker.cpp} 生成带类型的 IR，\path{src/optimizer.cpp} 负责控制流分析、局部优化与寄存器分配，\path{src/rv64.cpp} 负责生成汇编。配套运行库位于 \path{test/libcactio.c}，后端功能测试脚本为 \path{test/test_pr003.py}。
+
+\subsection{测试结果}
+测试版本为 \code{2c703b2}。本地 CTest 的符号表、词法语法、语义、IR 解释执行和 RV64 测试均通过。课程集群用 G++ 11.4 从同一个源码包独立构建，前四组回归测试全部通过。随后用 Spike 执行 78 个程序的三档输出，共 234 次，逐项检查标准输出和退出码。
+\begin{center}
+\begin{tabular}{lcccl}
+\toprule
+样例 & O0 & O1 & O2 & 对照依据\\
+\midrule
+课程功能样例 & 71/71 & 71/71 & 71/71 & 课程提供的输出文件\\
+性能程序 & 3/3 & 3/3 & 3/3 & 集群 GCC 运行结果\\
+扩展边界样例 & 4/4 & 4/4 & 4/4 & 手算输出和返回值\\
+\bottomrule
+\end{tabular}
+\end{center}
+集群实例未预装 RV64 工具。测试目录使用本地提供的 GNU Binutils 2.42、静态运行库、Spike 1.1.0 和代理内核。课程 I/O 库在本地转为汇编，再与目标程序一起在集群汇编、链接。代理内核省略了两处模拟器不支持的环境配置寄存器写入。
+\subsection{四个扩展样例}
+\begin{description}
+\item[\code{abi}] 构造 12\,000 字节局部数组，分别调用含 10 个整数和 9 个双精度参数的函数。输入 Q 后依次输出 Q、600 和 $-1.000000$。返回值 0 同时验证短路副作用与数组的隐式初始化。
+\item[\code{symbols}] 让用户函数与运行库符号重名。数组声明后计数器仍为 0，调用用户函数后按预期返回 2。
+\item[\code{bool\_io}] 连续输入四个布尔记号，检查输出顺序与每次读取的边界。
+\item[\code{liveness}] 让多个变量同时活跃，在循环中引入继续、跳出和条件赋值。输出 41、0.750000 和 3.000000，退出码 1 表示右侧调用执行了一次。
+\end{description}
+\subsection{差分测试与优化检查}
+另用固定种子 3103 在本地生成 80 个函数，每个函数包含十个局部整数、分支、循环和带副作用的调用。三个级别的 RV64 程序在 QEMU 上均与 GCC 的 80 个返回结果及最终调用次数一致。GCC 参考程序启用了未定义行为检查。
+
+仅比较输出无法证明优化生效，因此测试还检查汇编。两个连续的同源乘法由两次降至一次，常量浮点加法不再出现 \code{fadd.s}，循环自增直接更新保存寄存器。未指定优化级别时的输出与显式 \code{-O0} 逐字节相同。
+
+
+\subsection{Spike 动态指令数}
+表中数值来自集群运行 \code{spike pk -s} 输出的 \code{instructions}。三组输入依次为 50、32 32 32 16 和 99。各档使用相同输入及静态链接方式，降幅按 $1-N_{\rm O2}/N_{\rm O0}$ 计算。
+\begin{center}
+\begin{tabular}{lrrrr}
+\toprule
+程序 & O0 & O1 & O2 & O2 降幅\\
+\midrule
+\code{fib\_subseq} & 929\,513 & 817\,292 & 716\,223 & 22.9\%\\
+\code{matrix} & 5\,696\,042 & 4\,559\,399 & 3\,080\,126 & 45.9\%\\
+\code{tim\_sort} & 748\,657 & 705\,504 & 647\,098 & 13.6\%\\
+\bottomrule
+\end{tabular}
+\end{center}
+\noindent\textbf{与上版 O2 比较}\quad 以旧版 \code{9ef5a84} 的 O2 指令数为分母，比较同一输入在两版程序中的总指令数。条形长度表示相对降幅。
+\begin{center}
+\begin{tabular}{lrrl}
+\toprule
+程序 & 上版 O2 & 本版 O2 & 相对降幅\\
+\midrule
+\code{fib\_subseq}&778\,791&716\,223&\textcolor{black!65}{\rule{1.61cm}{7pt}}\quad 8.0\%\\
+\code{matrix}&3\,902\,651&3\,080\,126&\textcolor{black!65}{\rule{4.22cm}{7pt}}\quad 21.1\%\\
+\code{tim\_sort}&676\,264&647\,098&\textcolor{black!65}{\rule{0.86cm}{7pt}}\quad 4.3\%\\
+\bottomrule
+\end{tabular}
+\end{center}
+矩阵程序的收益最大。三重循环反复使用下标，减少一次栈访问可以在许多迭代中重复受益。排序程序还要输出 100 个整数，库函数指令计入总量。两版的变化包含标量赋值和寄存器分配等多项改进，不能单独归因于某一个优化，也不能直接换算为硬件加速比。
+\subsection{复现方法}
+在安装了 CMake、Java、C++ 编译器和 Python 3 的 Linux 或 WSL 环境中，进入源码根目录执行以下命令。配置时若能找到 RV64 交叉 GCC 和 QEMU，CTest 会同时注册后端测试。
+\begin{lstlisting}[language=bash]
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j 4
+ctest --test-dir build --output-on-failure
+\end{lstlisting}
+以斐波那契子序列程序为例，使用 O2 生成汇编，并通过交叉 GCC 和 QEMU 验证运行结果。
+\begin{lstlisting}[language=bash]
+./build/compiler -O2 test/samples_codegen/fib_subseq.cact -o fib.s
+riscv64-linux-gnu-gcc -static fib.s test/libcactio.c -o fib
+echo 50 | qemu-riscv64 ./fib
+\end{lstlisting}
+在配有 Spike、代理内核及交叉编译器的环境中，可通过 \path{test/bench_spike.py} 统计三个性能程序的指令数。使用环境变量 \texttt{SPIKE}、\texttt{PK} 和 \texttt{RVCC} 指定工具路径。
+
+\section{总结}
+本次实验将 PR002 的栈式 IR 转换为 RV64 汇编，实现了从 CACT 源码到目标代码的编译流程。三档优化均通过了功能与扩展测试。在相同输入下，三个性能程序的 O2 动态指令数相较 O0 分别下降 22.9\%、45.9\% 和 13.6\%。
+
+后端优化需要遵守函数调用约定。即使某个形参未被使用，编译器也要按原顺序为它计算参数位置，才能从正确的寄存器或栈槽读取后续参数。为用户函数分配独立的内部符号，也能避免数组清零时误调用用户定义的同名函数。
+
+循环中的变量可能在下一次迭代中继续使用，因此需要反复计算各基本块的活跃集合，直到结果稳定。对于跨函数调用仍然活跃的值，还要确保调用结束后能够正确读取。实验中通过带副作用的赋值、寄存器压力测试以及与 GCC 的差分对照，验证了这些情况下优化前后的程序行为一致。
+\end{document}
